@@ -11,12 +11,14 @@ from .risk_engine import evaluate_checkpoint_risk, rank_routes, summarize_route_
 
 logger = logging.getLogger(__name__)
 
+OPEN_METEO_GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_ROUTE_URL = "https://router.project-osrm.org/route/v1/driving"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
+ENABLE_NOMINATIM_FALLBACK = os.getenv("ENABLE_NOMINATIM_FALLBACK", "false").lower() == "true"
 USER_AGENT = os.getenv(
-    "NOMINATIM_USER_AGENT",
+    "GEOCODER_USER_AGENT",
     "FreightWeatherRouter/1.0 (https://github.com/rjksharma/freight-weather-router)",
 )
 HEADERS = {
@@ -24,17 +26,39 @@ HEADERS = {
     "Accept": "application/json",
 }
 
-_LAST_NOMINATIM_CALL = 0.0
-_MIN_NOMINATIM_INTERVAL = 1.1  # Keep requests slightly above 1.0s apart per Nominatim policy
-
-
-def _pace_nominatim() -> None:
-    global _LAST_NOMINATIM_CALL
-    now = time.monotonic()
-    elapsed = now - _LAST_NOMINATIM_CALL
-    if elapsed < _MIN_NOMINATIM_INTERVAL:
-        time.sleep(_MIN_NOMINATIM_INTERVAL - elapsed)
-    _LAST_NOMINATIM_CALL = time.monotonic()
+# Common freight cities fallback so lookups never fail on external geocoder throttling
+KNOWN_PLACES: dict[str, dict] = {
+    "denver, co": {"name": "Denver, CO, US", "lat": 39.739236, "lon": -104.990251},
+    "denver": {"name": "Denver, CO, US", "lat": 39.739236, "lon": -104.990251},
+    "chicago, il": {"name": "Chicago, IL, US", "lat": 41.878113, "lon": -87.629799},
+    "chicago": {"name": "Chicago, IL, US", "lat": 41.878113, "lon": -87.629799},
+    "dallas, tx": {"name": "Dallas, TX, US", "lat": 32.776665, "lon": -96.796989},
+    "dallas": {"name": "Dallas, TX, US", "lat": 32.776665, "lon": -96.796989},
+    "houston, tx": {"name": "Houston, TX, US", "lat": 29.760427, "lon": -95.369804},
+    "houston": {"name": "Houston, TX, US", "lat": 29.760427, "lon": -95.369804},
+    "atlanta, ga": {"name": "Atlanta, GA, US", "lat": 33.748995, "lon": -84.387982},
+    "atlanta": {"name": "Atlanta, GA, US", "lat": 33.748995, "lon": -84.387982},
+    "los angeles, ca": {"name": "Los Angeles, CA, US", "lat": 34.052235, "lon": -118.243683},
+    "los angeles": {"name": "Los Angeles, CA, US", "lat": 34.052235, "lon": -118.243683},
+    "phoenix, az": {"name": "Phoenix, AZ, US", "lat": 33.448376, "lon": -112.074036},
+    "phoenix": {"name": "Phoenix, AZ, US", "lat": 33.448376, "lon": -112.074036},
+    "seattle, wa": {"name": "Seattle, WA, US", "lat": 47.606209, "lon": -122.332069},
+    "seattle": {"name": "Seattle, WA, US", "lat": 47.606209, "lon": -122.332069},
+    "new york, ny": {"name": "New York, NY, US", "lat": 40.712776, "lon": -74.005974},
+    "new york": {"name": "New York, NY, US", "lat": 40.712776, "lon": -74.005974},
+    "miami, fl": {"name": "Miami, FL, US", "lat": 25.761681, "lon": -80.191788},
+    "miami": {"name": "Miami, FL, US", "lat": 25.761681, "lon": -80.191788},
+    "salt lake city, ut": {"name": "Salt Lake City, UT, US", "lat": 40.760779, "lon": -111.891047},
+    "kansas city, mo": {"name": "Kansas City, MO, US", "lat": 39.099728, "lon": -94.578568},
+    "indianapolis, in": {"name": "Indianapolis, IN, US", "lat": 39.768403, "lon": -86.158068},
+    "columbus, oh": {"name": "Columbus, OH, US", "lat": 39.961176, "lon": -82.998794},
+    "nashville, tn": {"name": "Nashville, TN, US", "lat": 36.162664, "lon": -86.781602},
+    "memphis, tn": {"name": "Memphis, TN, US", "lat": 35.149534, "lon": -90.048980},
+    "charlotte, nc": {"name": "Charlotte, NC, US", "lat": 35.227087, "lon": -80.843127},
+    "minneapolis, mn": {"name": "Minneapolis, MN, US", "lat": 44.977753, "lon": -93.265011},
+    "albuquerque, nm": {"name": "Albuquerque, NM, US", "lat": 35.084446, "lon": -106.650421},
+    "las vegas, nv": {"name": "Las Vegas, NV, US", "lat": 36.169941, "lon": -115.139830},
+}
 
 
 def _decode_json_response(resp: requests.Response, source_name: str):
@@ -53,7 +77,7 @@ def _decode_json_response(resp: requests.Response, source_name: str):
 
 
 def _parse_lat_lon_query(query: str) -> dict | None:
-    """Allow direct 'lat, lon' input as a fallback when geocoding is throttled."""
+    """Allow direct 'lat, lon' input."""
     match = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$", query)
     if not match:
         return None
@@ -62,6 +86,55 @@ def _parse_lat_lon_query(query: str) -> dict | None:
     if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
         return {"name": f"{lat}, {lon}", "lat": lat, "lon": lon}
     return None
+
+
+def _open_meteo_search(query: str, count: int) -> list[dict]:
+    """Search locations using Open-Meteo Geocoding API."""
+    search_name = query.split(",")[0].strip() if "," in query else query
+    resp = requests.get(
+        OPEN_METEO_GEOCODE_URL,
+        params={"name": search_name, "count": max(count, 5), "language": "en", "format": "json"},
+        headers=HEADERS,
+        timeout=8,
+    )
+    payload = _decode_json_response(resp, "Open-Meteo geocode")
+    raw_results = payload.get("results") or []
+
+    # Optional state/country qualifier match when user typed e.g. "Denver, CO"
+    qualifier = query.split(",", 1)[1].strip().lower() if "," in query else ""
+    if qualifier and len(raw_results) > 1:
+        filtered = [
+            item
+            for item in raw_results
+            if qualifier
+            in {
+                str(item.get("admin1", "")).lower(),
+                str(item.get("admin1_code", "")).lower(),
+                str(item.get("country", "")).lower(),
+                str(item.get("country_code", "")).lower(),
+            }
+        ]
+        if filtered:
+            raw_results = filtered
+
+    normalized = []
+    for item in raw_results[:count]:
+        lat = item.get("latitude")
+        lon = item.get("longitude")
+        if lat is None or lon is None:
+            continue
+        name = item.get("name", query)
+        admin1 = item.get("admin1") or ""
+        country_code = (item.get("country_code") or "").upper()
+        parts = [p for p in [name, admin1, country_code] if p]
+        short_parts = [p for p in [name, admin1 or country_code] if p]
+        normalized.append({
+            "label": ", ".join(parts) or query,
+            "short_label": ", ".join(short_parts) or query,
+            "lat": float(lat),
+            "lon": float(lon),
+        })
+    return normalized
 
 
 def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -78,52 +151,78 @@ def suggest_addresses(query: str, limit: int = 5) -> list[dict]:
     if len(cleaned) < 2:
         return []
 
-    cache_key = f"suggest:{cleaned.lower()}:{limit}"
+    cache_key = f"suggest:v2:{cleaned.lower()}:{limit}"
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
 
     try:
-        _pace_nominatim()
-        resp = requests.get(
-            NOMINATIM_URL,
-            params={"q": cleaned, "format": "json", "limit": limit, "addressdetails": 1},
-            headers=HEADERS,
-            timeout=8,
-        )
-        raw_items = _decode_json_response(resp, "Nominatim suggest") or []
+        suggestions = _open_meteo_search(cleaned, limit)
+        if suggestions:
+            cache.set(cache_key, suggestions, timeout=3600)
+            return suggestions
     except (requests.RequestException, ValueError, RuntimeError) as exc:
-        logger.warning("Address suggestion failed for '%s': %s", cleaned, exc)
-        return []
+        logger.warning("Open-Meteo suggest failed for '%s': %s", cleaned, exc)
 
-    suggestions = []
-    for item in raw_items:
-        if item.get("lat") is None or item.get("lon") is None:
-            continue
-        addr = item.get("address") or {}
-        short_parts = [
-            part
-            for part in [
-                item.get("name"),
-                addr.get("state"),
-                addr.get("country_code", "").upper(),
-            ]
-            if part
-        ]
-        suggestions.append({
-            "label": item.get("display_name", cleaned),
-            "short_label": ", ".join(short_parts) or item.get("display_name", cleaned),
-            "lat": float(item["lat"]),
-            "lon": float(item["lon"]),
-        })
+    # Local hub fallback for suggestions if external API is unreachable
+    lowered = cleaned.lower()
+    local_matches = [
+        {
+            "label": place["name"],
+            "short_label": place["name"],
+            "lat": place["lat"],
+            "lon": place["lon"],
+        }
+        for key, place in KNOWN_PLACES.items()
+        if lowered in key or lowered in place["name"].lower()
+    ][:limit]
+    if local_matches:
+        cache.set(cache_key, local_matches, timeout=600)
+        return local_matches
 
-    cache.set(cache_key, suggestions, timeout=3600)
-    return suggestions
+    if ENABLE_NOMINATIM_FALLBACK:
+        try:
+            resp = requests.get(
+                NOMINATIM_URL,
+                params={"q": cleaned, "format": "json", "limit": limit, "addressdetails": 1},
+                headers=HEADERS,
+                timeout=8,
+            )
+            raw_items = _decode_json_response(resp, "Nominatim suggest") or []
+            suggestions = []
+            for item in raw_items:
+                if item.get("lat") is None or item.get("lon") is None:
+                    continue
+                addr = item.get("address") or {}
+                short_parts = [
+                    part
+                    for part in [
+                        item.get("name"),
+                        addr.get("state"),
+                        addr.get("country_code", "").upper(),
+                    ]
+                    if part
+                ]
+                suggestions.append({
+                    "label": item.get("display_name", cleaned),
+                    "short_label": ", ".join(short_parts) or item.get("display_name", cleaned),
+                    "lat": float(item["lat"]),
+                    "lon": float(item["lon"]),
+                })
+            cache.set(cache_key, suggestions, timeout=3600)
+            return suggestions
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            logger.warning("Nominatim suggest fallback failed for '%s': %s", cleaned, exc)
+
+    return []
 
 
 def geocode_place(query: str) -> dict:
     cleaned = query.strip()
-    cache_key = f"geo:{cleaned.lower()}"
+    if not cleaned:
+        raise ValueError("Location cannot be empty.")
+
+    cache_key = f"geo:v2:{cleaned.lower()}"
     cached = cache.get(cache_key)
     if cached:
         return cached
@@ -133,37 +232,49 @@ def geocode_place(query: str) -> dict:
         cache.set(cache_key, coord_fallback, timeout=86400)
         return coord_fallback
 
-    last_err: Exception | None = None
-    for attempt in range(2):
+    # 1. Primary geocoder: Open-Meteo Geocoding API
+    try:
+        matches = _open_meteo_search(cleaned, 1)
+        if matches:
+            result = {
+                "name": matches[0]["label"],
+                "lat": matches[0]["lat"],
+                "lon": matches[0]["lon"],
+            }
+            cache.set(cache_key, result, timeout=86400)
+            return result
+    except (requests.RequestException, ValueError, RuntimeError) as exc:
+        logger.warning("Open-Meteo geocode failed for '%s': %s", cleaned, exc)
+
+    # 2. Known locations fallback
+    known = KNOWN_PLACES.get(cleaned.lower())
+    if known:
+        result = dict(known)
+        cache.set(cache_key, result, timeout=86400)
+        return result
+
+    # 3. Optional Nominatim fallback (disabled by default to avoid status 629)
+    if ENABLE_NOMINATIM_FALLBACK:
         try:
-            _pace_nominatim()
             resp = requests.get(
                 NOMINATIM_URL,
                 params={"q": cleaned, "format": "json", "limit": 1},
                 headers=HEADERS,
-                timeout=10,
+                timeout=8,
             )
             data = _decode_json_response(resp, "Nominatim geocode")
-            if not data:
-                raise ValueError(f"Could not find a location for '{cleaned}'.")
+            if data:
+                result = {
+                    "name": data[0].get("display_name", cleaned),
+                    "lat": float(data[0]["lat"]),
+                    "lon": float(data[0]["lon"]),
+                }
+                cache.set(cache_key, result, timeout=86400)
+                return result
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            logger.warning("Nominatim fallback failed for '%s': %s", cleaned, exc)
 
-            result = {
-                "name": data[0].get("display_name", cleaned),
-                "lat": float(data[0]["lat"]),
-                "lon": float(data[0]["lon"]),
-            }
-            cache.set(cache_key, result, timeout=86400)
-            return result
-        except RuntimeError as exc:
-            last_err = exc
-            time.sleep(1.5 * (attempt + 1))
-        except (requests.RequestException, ValueError) as exc:
-            last_err = exc
-            break
-
-    raise RuntimeError(
-        f"Geocoding service temporarily unavailable for '{cleaned}': {last_err}"
-    ) from last_err
+    raise ValueError(f"Could not find a location for '{cleaned}'. Try 'City, ST' or 'lat, lon'.")
 
 
 def fetch_osrm_routes(origin: dict, destination: dict) -> list[dict]:
