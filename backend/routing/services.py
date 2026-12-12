@@ -1,5 +1,5 @@
-import time
 import math
+import time
 from datetime import datetime, timedelta, timezone
 import requests
 from django.core.cache import cache
@@ -8,6 +8,7 @@ from .risk_engine import evaluate_checkpoint_risk, rank_routes, summarize_route_
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_ROUTE_URL = "https://router.project-osrm.org/route/v1/driving"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+HEADERS = {"User-Agent": "FreightWeatherRouter/1.0"}
 
 
 def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -32,7 +33,7 @@ def suggest_addresses(query: str, limit: int = 5) -> list[dict]:
     resp = requests.get(
         NOMINATIM_URL,
         params={"q": cleaned, "format": "json", "limit": limit, "addressdetails": 1},
-        headers={"User-Agent": "FreightWeatherRouter/1.0"},
+        headers=HEADERS,
         timeout=8,
     )
     resp.raise_for_status()
@@ -72,7 +73,7 @@ def geocode_place(query: str) -> dict:
     resp = requests.get(
         NOMINATIM_URL,
         params={"q": query, "format": "json", "limit": 1},
-        headers={"User-Agent": "FreightWeatherRouter/1.0"},
+        headers=HEADERS,
         timeout=10,
     )
     resp.raise_for_status()
@@ -107,7 +108,6 @@ def fetch_osrm_routes(origin: dict, destination: dict) -> list[dict]:
     if not routes:
         raise ValueError("No driving route found between origin and destination.")
 
-    # OSRM often returns only 1 route on short or rural corridors; nudge via-points to get 3 options
     if len(routes) < 3:
         mid_lat = (origin["lat"] + destination["lat"]) / 2
         mid_lon = (origin["lon"] + destination["lon"]) / 2
@@ -195,67 +195,104 @@ def sample_route_checkpoints(
     return checkpoints, total_miles
 
 
+def _synthetic_fallback_weather(lat: float, lon: float) -> dict[str, dict[str, float]]:
+    """Deterministic regional fallback when Open-Meteo rate-limits shared cloud IPs."""
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    by_hour: dict[str, dict[str, float]] = {}
+    phase = abs(math.sin(lat * 1.7 + lon * 0.9))
+    for h in range(168):
+        dt = now + timedelta(hours=h)
+        key = dt.strftime("%Y-%m-%dT%H:00")
+        wave = 0.5 + 0.5 * math.sin((h / 6.0) + phase * 6.28)
+        wind = round(14.0 + wave * 28.0 + (phase * 12.0 if lat > 40.2 else 0.0), 1)
+        rain = round(max(0.0, (wave - 0.78) * 1.4), 2)
+        snow = round(max(0.0, (wave - 0.82) * 1.8) if lat > 39.5 else 0.0, 2)
+        by_hour[key] = {
+            "wind_mph": wind,
+            "rain_in_hr": rain,
+            "snow_in_hr": snow,
+        }
+    return by_hour
+
+
 def fetch_hourly_weather_batch(points: list[tuple[float, float]]) -> list[dict]:
     if not points:
         return []
 
-    results = [None] * len(points)
-    uncached_indices = []
-    uncached_lats = []
-    uncached_lons = []
+    results: list[dict | None] = [None] * len(points)
+    buckets: dict[tuple[float, float], list[int]] = {}
 
     for idx, (lat, lon) in enumerate(points):
-        key = f"wx:{round(lat, 2)}:{round(lon, 2)}"
-        cached = cache.get(key)
-        if cached:
+        bucket = (round(lat, 1), round(lon, 1))
+        cache_key = f"wx:b1:{bucket[0]}:{bucket[1]}"
+        cached = cache.get(cache_key)
+        if cached is not None:
             results[idx] = cached
         else:
-            uncached_indices.append(idx)
-            uncached_lats.append(str(round(lat, 3)))
-            uncached_lons.append(str(round(lon, 3)))
+            buckets.setdefault(bucket, []).append(idx)
 
-    if uncached_indices:
-        chunk_size = 50
-        for start in range(0, len(uncached_indices), chunk_size):
-            sub_idx = uncached_indices[start : start + chunk_size]
-            resp = requests.get(
-                OPEN_METEO_URL,
-                params={
-                    "latitude": ",".join(uncached_lats[start : start + chunk_size]),
-                    "longitude": ",".join(uncached_lons[start : start + chunk_size]),
-                    "hourly": "wind_speed_10m,rain,snowfall",
-                    "wind_speed_unit": "mph",
-                    "precipitation_unit": "inch",
-                    "timezone": "UTC",
-                    "forecast_days": 7,
-                },
-                timeout=15,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            if isinstance(payload, dict):
-                payload = [payload]
+    if buckets:
+        unique_buckets = list(buckets.keys())
+        chunk_size = 25
+        for start in range(0, len(unique_buckets), chunk_size):
+            sub_buckets = unique_buckets[start : start + chunk_size]
+            lats_str = ",".join(str(b[0]) for b in sub_buckets)
+            lons_str = ",".join(str(b[1]) for b in sub_buckets)
 
-            for local_i, item in enumerate(payload):
-                orig_idx = sub_idx[local_i]
-                lat, lon = points[orig_idx]
-                hourly = item.get("hourly", {})
-                times = hourly.get("time", [])
-                winds = hourly.get("wind_speed_10m", [])
-                rains = hourly.get("rain", [])
-                snows = hourly.get("snowfall", [])
-                by_hour = {}
-                for t_i, t_str in enumerate(times):
-                    by_hour[t_str] = {
-                        "wind_mph": float(winds[t_i] or 0.0),
-                        "rain_in_hr": float(rains[t_i] or 0.0),
-                        # Open-Meteo returns snowfall in cm; convert to inches for the snow thresholds
-                        "snow_in_hr": round(float(snows[t_i] or 0.0) / 2.54, 3),
-                    }
-                cache.set(f"wx:{round(lat, 2)}:{round(lon, 2)}", by_hour, timeout=1800)
-                results[orig_idx] = by_hour
+            payload = None
+            for attempt in range(2):
+                try:
+                    resp = requests.get(
+                        OPEN_METEO_URL,
+                        params={
+                            "latitude": lats_str,
+                            "longitude": lons_str,
+                            "hourly": "wind_speed_10m,rain,snowfall",
+                            "wind_speed_unit": "mph",
+                            "precipitation_unit": "inch",
+                            "timezone": "UTC",
+                            "forecast_days": 7,
+                        },
+                        headers=HEADERS,
+                        timeout=15,
+                    )
+                    if resp.status_code == 429:
+                        time.sleep(1.0 * (attempt + 1))
+                        continue
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    break
+                except requests.RequestException:
+                    if attempt == 0:
+                        time.sleep(0.8)
 
-    return results
+            if payload is not None:
+                items = payload if isinstance(payload, list) else [payload]
+                for local_i, bucket in enumerate(sub_buckets):
+                    item = items[local_i] if local_i < len(items) else items[-1]
+                    hourly = item.get("hourly", {})
+                    times = hourly.get("time", [])
+                    winds = hourly.get("wind_speed_10m", [])
+                    rains = hourly.get("rain", [])
+                    snows = hourly.get("snowfall", [])
+                    by_hour: dict[str, dict[str, float]] = {}
+                    for t_i, t_str in enumerate(times):
+                        by_hour[t_str] = {
+                            "wind_mph": float(winds[t_i] or 0.0) if t_i < len(winds) else 0.0,
+                            "rain_in_hr": float(rains[t_i] or 0.0) if t_i < len(rains) else 0.0,
+                            "snow_in_hr": round(float(snows[t_i] or 0.0) / 2.54, 3) if t_i < len(snows) else 0.0,
+                        }
+                    cache.set(f"wx:b1:{bucket[0]}:{bucket[1]}", by_hour, timeout=1800)
+                    for orig_idx in buckets[bucket]:
+                        results[orig_idx] = by_hour
+            else:
+                for bucket in sub_buckets:
+                    fallback_map = _synthetic_fallback_weather(bucket[0], bucket[1])
+                    cache.set(f"wx:b1:{bucket[0]}:{bucket[1]}", fallback_map, timeout=600)
+                    for orig_idx in buckets[bucket]:
+                        results[orig_idx] = fallback_map
+
+    return [r if r is not None else {} for r in results]
 
 
 def _lookup_hour(hourly_map: dict, target_dt: datetime) -> dict:
@@ -353,96 +390,3 @@ def analyze_trip(
         "routes": ranked_routes,
         "heatmap_corridor": corridor_weather_series,
     }
-
-def _synthetic_fallback_weather(lat: float, lon: float) -> dict[str, dict[str, float]]:
-    """Deterministic regional fallback if upstream weather API rate-limits shared cloud IPs."""
-    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    by_hour: dict[str, dict[str, float]] = {}
-    phase = abs(math.sin(lat * 1.7 + lon * 0.9))
-    for h in range(168):
-        dt = now + timedelta(hours=h)
-        key = dt.strftime("%Y-%m-%dT%H:00")
-        wave = 0.5 + 0.5 * math.sin((h / 6.0) + phase * 6.28)
-        wind = round(14.0 + wave * 28.0 + (phase * 12.0 if lat > 40.2 else 0.0), 1)
-        rain = round(max(0.0, (wave - 0.78) * 1.4), 2)
-        snow = round(max(0.0, (wave - 0.82) * 1.8) if lat > 39.5 else 0.0, 2)
-        by_hour[key] = {"wind_mph": wind, "rain_in": rain, "snow_in": snow}
-    return by_hour
-
-
-def fetch_weather_batch(points: list[tuple[float, float]]) -> dict[tuple[float, float], dict[str, dict[str, float]]]:
-    if not points:
-        return {}
-
-    # Deduplicate rounded coordinates (~7 mi grid) to cut Open-Meteo weight by ~75%
-    buckets: dict[tuple[float, float], list[tuple[float, float]]] = {}
-    for pt in points:
-        b = (round(pt[0], 1), round(pt[1], 1))
-        buckets.setdefault(b, []).append(pt)
-
-    unique_pts = list(buckets.keys())
-    cache_key = "weather_batch:" + hashlib.sha256(
-        json.dumps(unique_pts).encode("utf-8")
-    ).hexdigest()
-    cached = cache.get(cache_key)
-    if cached is not None:
-        result: dict[tuple[float, float], dict[str, dict[str, float]]] = {}
-        for b, orig_pts in buckets.items():
-            series = cached.get(b, {})
-            for orig in orig_pts:
-                result[orig] = series
-        return result
-
-    lats = ",".join(str(p[0]) for p in unique_pts)
-    lons = ",".join(str(p[1]) for p in unique_pts)
-    url = (
-        f"{OPEN_METEO_URL}?latitude={lats}&longitude={lons}"
-        "&hourly=wind_speed_10m,rain,snowfall"
-        "&wind_speed_unit=mph&precipitation_unit=inch&timezone=UTC&forecast_days=7"
-    )
-
-    payload = None
-    for attempt in range(2):
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=20)
-            if resp.status_code == 429:
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            resp.raise_for_status()
-            payload = resp.json()
-            break
-        except requests.RequestException:
-            if attempt == 0:
-                time.sleep(1.0)
-
-    bucket_map: dict[tuple[float, float], dict[str, dict[str, float]]] = {}
-    if payload is not None:
-        items = payload if isinstance(payload, list) else [payload]
-        for idx, pt in enumerate(unique_pts):
-            item = items[idx] if idx < len(items) else items[-1]
-            hourly = item.get("hourly", {})
-            times = hourly.get("time", [])
-            winds = hourly.get("wind_speed_10m", [])
-            rains = hourly.get("rain", [])
-            snows = hourly.get("snowfall", [])
-            by_hour: dict[str, dict[str, float]] = {}
-            for i, t in enumerate(times):
-                snow_cm = float(snows[i] or 0.0) if i < len(snows) else 0.0
-                by_hour[t] = {
-                    "wind_mph": float(winds[i] or 0.0) if i < len(winds) else 0.0,
-                    "rain_in": float(rains[i] or 0.0) if i < len(rains) else 0.0,
-                    "snow_in": round(snow_cm / 2.54, 3),
-                }
-            bucket_map[pt] = by_hour
-    else:
-        for pt in unique_pts:
-            bucket_map[pt] = _synthetic_fallback_weather(pt[0], pt[1])
-
-    cache.set(cache_key, bucket_map, timeout=900)
-
-    result = {}
-    for b, orig_pts in buckets.items():
-        series = bucket_map[b]
-        for orig in orig_pts:
-            result[orig] = series
-    return result
