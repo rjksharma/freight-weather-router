@@ -1,3 +1,5 @@
+import json
+import logging
 import math
 import time
 from datetime import datetime, timedelta, timezone
@@ -5,10 +7,25 @@ import requests
 from django.core.cache import cache
 from .risk_engine import evaluate_checkpoint_risk, rank_routes, summarize_route_risk
 
+logger = logging.getLogger(__name__)
+
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_ROUTE_URL = "https://router.project-osrm.org/route/v1/driving"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 HEADERS = {"User-Agent": "FreightWeatherRouter/1.0"}
+
+
+def _decode_json_response(resp: requests.Response, source_name: str):
+    resp.raise_for_status()
+    raw_text = (resp.text or "").strip()
+    if not raw_text:
+        raise ValueError(f"Empty response body from {source_name}")
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Invalid JSON from {source_name} (status {resp.status_code}): {repr(raw_text[:200])}"
+        ) from exc
 
 
 def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -30,14 +47,17 @@ def suggest_addresses(query: str, limit: int = 5) -> list[dict]:
     if cached is not None:
         return cached
 
-    resp = requests.get(
-        NOMINATIM_URL,
-        params={"q": cleaned, "format": "json", "limit": limit, "addressdetails": 1},
-        headers=HEADERS,
-        timeout=8,
-    )
-    resp.raise_for_status()
-    raw_items = resp.json() or []
+    try:
+        resp = requests.get(
+            NOMINATIM_URL,
+            params={"q": cleaned, "format": "json", "limit": limit, "addressdetails": 1},
+            headers=HEADERS,
+            timeout=8,
+        )
+        raw_items = _decode_json_response(resp, "Nominatim suggest") or []
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("Address suggestion failed for '%s': %s", cleaned, exc)
+        return []
 
     suggestions = []
     for item in raw_items:
@@ -76,8 +96,7 @@ def geocode_place(query: str) -> dict:
         headers=HEADERS,
         timeout=10,
     )
-    resp.raise_for_status()
-    data = resp.json()
+    data = _decode_json_response(resp, "Nominatim geocode")
     if not data:
         raise ValueError(f"Could not find a location for '{query}'.")
 
@@ -102,8 +121,7 @@ def fetch_osrm_routes(origin: dict, destination: dict) -> list[dict]:
         },
         timeout=15,
     )
-    resp.raise_for_status()
-    payload = resp.json()
+    payload = _decode_json_response(resp, "OSRM route")
     routes = payload.get("routes", [])
     if not routes:
         raise ValueError("No driving route found between origin and destination.")
@@ -129,10 +147,12 @@ def fetch_osrm_routes(origin: dict, destination: dict) -> list[dict]:
                     params={"overview": "full", "geometries": "geojson"},
                     timeout=10,
                 )
-                alt_data = alt_resp.json().get("routes", [])
+                alt_payload = _decode_json_response(alt_resp, "OSRM alternate route")
+                alt_data = alt_payload.get("routes", [])
                 if alt_data:
                     routes.append(alt_data[0])
-            except requests.RequestException:
+            except (requests.RequestException, ValueError) as exc:
+                logger.warning("Alternate OSRM route skipped: %s", exc)
                 continue
 
     return routes[:3]
@@ -241,6 +261,7 @@ def fetch_hourly_weather_batch(points: list[tuple[float, float]]) -> list[dict]:
 
             payload = None
             for attempt in range(2):
+                resp = None
                 try:
                     resp = requests.get(
                         OPEN_METEO_URL,
@@ -257,12 +278,19 @@ def fetch_hourly_weather_batch(points: list[tuple[float, float]]) -> list[dict]:
                         timeout=15,
                     )
                     if resp.status_code == 429:
+                        logger.warning("Open-Meteo rate-limited (429) on attempt %d", attempt + 1)
                         time.sleep(1.0 * (attempt + 1))
                         continue
-                    resp.raise_for_status()
-                    payload = resp.json()
+                    payload = _decode_json_response(resp, "Open-Meteo forecast")
                     break
-                except requests.RequestException:
+                except (requests.RequestException, ValueError) as exc:
+                    body_preview = repr((resp.text or "")[:200]) if resp is not None else "<no response>"
+                    logger.warning(
+                        "Open-Meteo fetch/parse failed (attempt %d): %s | body=%s",
+                        attempt + 1,
+                        exc,
+                        body_preview,
+                    )
                     if attempt == 0:
                         time.sleep(0.8)
 
